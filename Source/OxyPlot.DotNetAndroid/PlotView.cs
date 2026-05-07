@@ -76,10 +76,13 @@ public class PlotView : View, IPlotView
     {
         lock (_invalidateLock)
         {
+            bool wasClean = !_isModelInvalidated;
             _isModelInvalidated = true;
             _updateDataFlag = _updateDataFlag || updateData;
+            // Only schedule a redraw on the clean → dirty transition.
+            // Subsequent calls before OnDraw runs are no-ops on the logic side.
+            if (wasClean) Invalidate();
         }
-        Invalidate();
     }
 
     public void SetCursorType(CursorType cursorType) { }
@@ -111,6 +114,11 @@ public class PlotView : View, IPlotView
 
     protected override void OnDetachedFromWindow()
     {
+        lock (_renderingLock)
+        {
+            _rc?.Dispose();
+            _rc = null;
+        }
         Model = null;
         base.OnDetachedFromWindow();
     }
@@ -147,19 +155,50 @@ public class PlotView : View, IPlotView
 /// <summary>
 /// Render context for Android Canvas.
 /// </summary>
-internal class AndroidCanvasRenderContext : IRenderContext
+internal class AndroidCanvasRenderContext : IRenderContext, IDisposable
 {
     private Canvas? _canvas;
     private readonly float _dpiScale;
+
+    /// <summary>
+    /// Shared paint for all draw calls. Must only be read after Configure() is called
+    /// and before the next call on this render context (single-threaded render path).
+    /// </summary>
     private readonly Paint _paint = new Paint { AntiAlias = true };
+
     // Cached objects reused each frame to avoid repeated JNI allocations
     private readonly Paint _measurePaint = new Paint { AntiAlias = true };
+
+    /// <summary>Reused path for DrawLine and non-closing BuildPath calls.</summary>
     private readonly Android.Graphics.Path _path = new Android.Graphics.Path();
+
+    /// <summary>Separate reused path for DrawPolygon (close:true) to avoid sharing with DrawLine.</summary>
+    private readonly Android.Graphics.Path _polygonPath = new Android.Graphics.Path();
+
+    /// <summary>
+    /// Shared RectF for DrawRect/DrawOval. Must be consumed before the next draw call
+    /// (single-threaded render path — safe, but fragile).
+    /// </summary>
     private readonly RectF _rectF = new RectF();
+
+    // Cached FontMetrics instances — filled in-place via GetFontMetrics(fm) to avoid
+    // per-call allocations from the no-argument GetFontMetrics() overload.
+    private readonly Paint.FontMetrics _fontMetrics = new Paint.FontMetrics();
+    private readonly Paint.FontMetrics _measureFontMetrics = new Paint.FontMetrics();
 
     public AndroidCanvasRenderContext(float dpiScale)
     {
         _dpiScale = dpiScale;
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        _paint.Dispose();
+        _measurePaint.Dispose();
+        _path.Dispose();
+        _polygonPath.Dispose();
+        _rectF.Dispose();
     }
 
     public void SetTarget(Canvas canvas) => _canvas = canvas;
@@ -263,7 +302,8 @@ internal class AndroidCanvasRenderContext : IRenderContext
         _paint.TextSize = (float)(fontSize * _dpiScale);
         _paint.FakeBoldText = fontWeight >= 700;
 
-        var fm = _paint.GetFontMetrics();
+        _paint.GetFontMetrics(_fontMetrics);
+        var fm = _fontMetrics;
         var textWidth = _paint.MeasureText(text);
 
         float dx = halign switch
@@ -294,7 +334,8 @@ internal class AndroidCanvasRenderContext : IRenderContext
         if (string.IsNullOrEmpty(text)) return OxySize.Empty;
         _measurePaint.TextSize = (float)(fontSize * _dpiScale);
         _measurePaint.FakeBoldText = fontWeight >= 700;
-        var fm = _measurePaint.GetFontMetrics();
+        _measurePaint.GetFontMetrics(_measureFontMetrics);
+        var fm = _measureFontMetrics;
         return new OxySize(_measurePaint.MeasureText(text), fm!.Bottom - fm.Top);
     }
 
@@ -335,12 +376,15 @@ internal class AndroidCanvasRenderContext : IRenderContext
 
     private Android.Graphics.Path BuildPath(IList<ScreenPoint> points, bool close)
     {
-        _path.Reset();
-        _path.MoveTo((float)points[0].X, (float)points[0].Y);
+        // Use a separate path instance for closed polygons so that DrawLine's
+        // open _path is never overwritten mid-render.
+        var target = close ? _polygonPath : _path;
+        target.Reset();
+        target.MoveTo((float)points[0].X, (float)points[0].Y);
         for (int i = 1; i < points.Count; i++)
-            _path.LineTo((float)points[i].X, (float)points[i].Y);
-        if (close) _path.Close();
-        return _path;
+            target.LineTo((float)points[i].X, (float)points[i].Y);
+        if (close) target.Close();
+        return target;
     }
 }
 
