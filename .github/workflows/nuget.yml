@@ -6,6 +6,9 @@ on:
 jobs:
   deployment:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
     - name: Check out the repository
       uses: actions/checkout@v3
@@ -24,5 +27,12 @@ jobs:
       with:
         name: OxyPlot.DotNetAndroid
         path: Source/OxyPlot.DotNetAndroid/bin/Release/OxyPlot.DotNetAndroid.${{ github.event.release.tag_name }}.nupkg
+    - name: Log in to NuGet.org
+      id: nuget-login
+      uses: NuGet/login@v1
+      with:
+        user: ${{ secrets.NUGET_USER }}
     - name: Publish the NuGet package
-      run: dotnet nuget push **/*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --no-symbols
+      env:
+        NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+      run: dotnet nuget push **/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --no-symbols
